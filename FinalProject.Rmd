@@ -1,0 +1,313 @@
+---
+title: "FinalProject"
+author: "Aidyn Neiman"
+date: "2026-04-16"
+output: html_document
+---
+
+# Bayesian project starter script
+**Project:** Bottlenose dolphin group size across space and time
+**Data:** OBIS-SEAMAP Sarasota Dolphin Research Program
+**Following bayesian workflow**
+
+
+**enter in console:**
+
+install.packages("cmdstanr",repos = c("https://mc-stan.org/r-packages/", "https://cloud.r-project.org"))
+cmdstanr::install_cmdstan()
+
+# 0. Packages
+```{r setup, include=FALSE}
+library(tidyverse)
+library(lubridate)
+library(brms)
+library(bayesplot)
+
+knitr::opts_chunk$set(echo = TRUE)
+theme_set(theme_minimal())
+```
+
+# 1. Define the question  
+**Question:  **
+How does expected dolphin group size vary over time and across space?
+
+**Answer:**
+y_i = observed group size for sighting i
+
+**Why this model?**
+Group size is count data and appears overdispersed, so use a Negative Binomial model. Professor suggested a geostatistical/spatial component so Ill include a spatial effect of longitude and latitude.
+
+# 2. read and clean real data
+```{r}
+d <- read_csv("obisData.csv", show_col_types = FALSE)
+
+d_clean <- d %>%mutate(date_time = ymd_hms(date_time, quiet = TRUE),
+                       year = year(date_time),
+                       month = month(date_time),
+                       group_size = as.integer(group_size),
+                       latitude = as.numeric(latitude),
+                       longitude = as.numeric(longitude)) %>%filter(
+                         !is.na(group_size),
+                         !is.na(year),
+                         !is.na(month),
+                         !is.na(latitude),
+                         !is.na(longitude),
+                         group_size > 0) %>% mutate(year_c = year - mean(year),
+                                                    lon_s = as.numeric(scale(longitude)),
+                                                    lat_s = as.numeric(scale(latitude)),
+                                                    month_f = factor(month))
+
+glimpse(d_clean)
+summary(d_clean$group_size)
+```
+
+# 3. exploratory plots
+
+```{r}
+ggplot(d_clean, aes(x = group_size)) +
+  geom_histogram(binwidth = 1) +
+  labs(title = "distribution of dolphin group size")
+
+ggplot(d_clean, aes(x = year, y = group_size)) +
+  geom_point(alpha = 0.15) +
+  geom_smooth(se = FALSE) +
+  labs(title = "group size over time")
+
+ggplot(d_clean, aes(x = longitude, y = latitude, color = group_size)) +
+  geom_point(alpha = 0.6) +
+  labs(title = "spatial pattern of group size")
+
+```
+
+# 4. define generative models
+**baseline non spatial model:**
+y_i ~ NegBin(mu_i, phi)  
+log(mu_i) = alpha + beta_year * year_c_i + beta_month[month_i]
+
+**spatial model:**
+y_i ~ NegBin(mu_i, phi)
+log(mu_i) = alpha + beta_year * year_c_i + beta_month[month_i] + f(lon_s_i, lat_s_i)  
+where f(.) is a spatial Gaussian process term.
+
+# 5. define estimands
+ 1. beta_year = effect of year on expected group size
+ 2. beta_month = seasonal differences in expected group size
+ 3. spatial surface f(lon, lat) = how expected group size changes across space
+ 4. posterior expected mean group size = chosen years/locations
+
+# 6. priors
+
+```{r}
+intercept_mean <- log(mean(d_clean$group_size))
+
+priors_nb <- c(
+  set_prior(paste0("normal(", intercept_mean, ", 1.5)"), class = "Intercept"),
+  set_prior("normal(0, 0.5)", class = "b"),
+  set_prior("exponential(1)", class = "shape"))
+
+```
+
+# 7. simulation of some fake data
+
+```{r}
+set.seed(716)
+
+n_sim <- 800
+
+sim_dat <- tibble(
+  year_c = rnorm(n_sim, 0, 1),
+  lon_s = runif(n_sim, -2, 2),
+  lat_s = runif(n_sim, -2, 2),
+  month = sample(1:12, n_sim, replace = TRUE),
+  month_f = factor(month))
+
+alpha_true <- log(6)
+beta_year_true <- 0.10
+month_eff_true <- c(-0.20, -0.10, -0.05, 0.00, 0.05, 0.10,0.10,  0.05,  0.00, -0.05, -0.10, -0.15)
+
+spatial_true <- with(sim_dat, 0.25 * sin(lon_s) - 0.20 * cos(lat_s))
+
+eta_true <- alpha_true +
+  beta_year_true * sim_dat$year_c +
+  month_eff_true[sim_dat$month] +
+  spatial_true
+mu_true <- exp(eta_true)
+shape_true <- 2.5
+
+sim_dat$group_size <- rnbinom(
+  n = n_sim,
+  mu = mu_true,
+  size = shape_true)
+
+sim_dat <- sim_dat %>% filter(group_size > 0)
+
+ggplot(sim_dat, aes(x = group_size)) +
+  geom_histogram(binwidth = 1) +
+  labs(title = "simulated group sizes")
+```
+
+# 8. fit model to fake simulation data
+
+```{r}
+intercept_mean_sim <- log(mean(sim_dat$group_size))
+
+priors_sim_nb <- c(set_prior(paste0("normal(", intercept_mean_sim, ", 1.5)"), class = "Intercept"),
+                   set_prior("normal(0, 0.5)", class = "b"),
+                   set_prior("exponential(1)", class = "shape"))
+
+fit_sim_nospatial <- brm(group_size ~ year_c + month_f,
+                         data = sim_dat,
+                         family = negbinomial(),
+                         prior = priors_sim_nb,
+                         sample_prior = "no",
+                         chains = 2,
+                         iter = 1000,
+                         warmup = 500,
+                         seed = 716,
+                         refresh = 100)
+
+fit_sim_spatial <- brm(group_size ~ year_c + month_f + gp(lon_s, lat_s, k = 20),
+                       data = sim_dat,
+                       family = negbinomial(),
+                       prior = priors_sim_nb,
+                       sample_prior = "no",
+                       chains = 2,
+                       iter = 1000,
+                       warmup = 500,
+                       seed = 716,
+                       refresh = 100)
+
+summary(fit_sim_nospatial)
+summary(fit_sim_spatial)
+
+loo_sim_nospatial <- loo(fit_sim_nospatial)
+loo_sim_spatial <- loo(fit_sim_spatial)
+loo_compare(loo_sim_nospatial, loo_sim_spatial)
+
+pp_check(fit_sim_nospatial)
+pp_check(fit_sim_spatial)
+
+posterior_summary(fit_sim_spatial, pars = "b_year_c")
+```
+
+# 9. fit real data
+
+```{r}
+set.seed(716)
+
+d_model <- d_clean %>%
+  slice_sample(n = min(500, nrow(d_clean)))
+
+fit_real_nospatial <- brm(
+  group_size ~ year_c + month_f,
+  data = d_model,
+  family = negbinomial(),
+  prior = priors_nb,
+  sample_prior = "no",
+  chains = 2,
+  iter = 1000,
+  warmup = 500,
+  seed = 716,
+  refresh = 100)
+
+summary(fit_real_nospatial)
+pp_check(fit_real_nospatial)
+
+```
+```{r}
+fit_real_spatial <- brm(group_size ~ year_c + month_f + gp(lon_s, lat_s, k = 20),
+  data = d_model,
+  family = negbinomial(),
+  prior = priors_nb,
+  sample_prior = "no",
+  chains = 2,
+  iter = 1000,
+  warmup = 500,
+  seed = 716,
+  refresh = 100)
+
+summary(fit_real_spatial)
+pp_check(fit_real_spatial)
+```
+
+
+
+# 10. convergence 'n model checkz
+```{r}
+summary(fit_real_nospatial)
+summary(fit_real_spatial)
+
+plot(fit_real_spatial)
+pp_check(fit_real_spatial)
+
+loo_real_nospatial <- loo(fit_real_nospatial)
+loo_real_spatial <- loo(fit_real_spatial)
+loo_compare(loo_real_nospatial, loo_real_spatial)
+```
+
+
+# 11. posterior summariez for estimandz ayoo
+
+```{r}
+posterior_summary(fit_real_spatial, pars = c("b_year_c"))
+
+posterior_summary(fit_real_spatial, pars = grep("^b_month_f", parnames(fit_real_spatial), value = TRUE))
+```
+
+# 12. prediction of group size vs time
+
+```{r}
+newdat_time <- tibble(
+  year_c = seq(min(d_model$year_c), max(d_model$year_c), length.out = 100),
+  month_f = factor(6, levels = levels(d_model$month_f)),
+  lon_s = 0,
+  lat_s = 0)
+
+pred_time <- fitted(fit_real_spatial, newdata = newdat_time, re_formula = NA) %>%
+  as_tibble() %>%
+  bind_cols(newdat_time)
+
+ggplot(pred_time, aes(x = year_c + mean(d_model$year), y = Estimate)) +
+  geom_line() +
+  geom_ribbon(aes(ymin = Q2.5, ymax = Q97.5), alpha = 0.2) +
+  labs(x = "year",
+       y = "expected group size",
+       title = "posterior expected group size over time")
+
+```
+
+
+# 13. Predicted spatial surface
+```{r}
+grid_dat <- expand_grid(
+  lon_s = seq(min(d_model$lon_s), max(d_model$lon_s), length.out = 50),
+  lat_s = seq(min(d_model$lat_s), max(d_model$lat_s), length.out = 50)) %>%
+  mutate(year_c = 0,month_f = factor(6, levels = levels(d_model$month_f)))
+
+pred_space <- fitted(fit_real_spatial, newdata = grid_dat, re_formula = NA) %>%
+  as_tibble() %>%
+  bind_cols(grid_dat)
+
+ggplot(pred_space, aes(x = lon_s, y = lat_s, fill = Estimate)) +
+  geom_raster() +
+  coord_equal() +
+  labs(x = "scaled longitude",
+       y = "scaled latitude",
+       fill = "expected\ngroup size",
+       title = "posterior spatial pattern in expected group size")
+```
+
+
+
+# 14. conclusion
+
+- this check in shows the main structure of the project so far
+- i cleaned the dolphin sighting data and started exploring patterns in group size over time and space
+- the negative binomial model seems like a good fit because group size is count data and is overdispersed
+- i also tested a spatial model using longitude and latitude but its more computationally expensive and still needs more checking
+- next ill focus on improving model convergence, comparing the spatial and non spatial models, and writing up what the posterior results suggest
+
+
+# AI statement
+I had to use chatgpt when i started doing the simulations because they would load for 30 minutes with no result. I ended up force quitting R so I thought I was stuck in a recursive code or something, but AI told me to clean my global environment and change my package setup code to not have the cmd/stan, and instead run that in the console. This ended up fixing the never ending "compiling stan code" issue.
+
